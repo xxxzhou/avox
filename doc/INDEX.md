@@ -23,6 +23,7 @@ avox 是跨平台音视频播放器 SDK，支持直播流、本地媒体、硬�
 | [webrtc](webrtc/) | WebRTC 集成、编译、编解码器对接、双向通话 |
 | [virtualproduction](virtualproduction/README.md) | VR/MR·XR 相机标定、手眼标定、虚实融合、超低延迟传输、游戏引擎直通 (虚拟制片, 来自 aocec 整理同步) |
 | [platforms](platforms/) | 平台开发: Android / iOS / Linux (硬解、NDK、Xcode 等) |
+| [integration](integration/README.md) | **宿主集成注意事项**: 资源摆位/插件与符号/Vulkan loader/运行期注入/商店签名, 以及静默失败速查 (panvox·avoxkit 实证) |
 | [code-wiki](code-wiki/README.md) | 代码架构 Wiki: 概览/目录/核心类/依赖/构建 |
 | [ai](ai/) | AI 功能: inpaint 图像修复、语音转文字 |
 | [build](build/) | 构建: 脚本/CMake、Android、FFmpeg、SWIG |
@@ -230,6 +231,7 @@ class IAudioRender {
 - AI 功能 → [AI 模块](ai/)
 - GPU 直通/纹理共享 → [多平台GPU共享](player/decode/多平台GPU共享.md)
 - 排查案例（花屏 / 卡顿 / 上屏停顿 / seek / 网络） → [排查案例集](reports/README.md)
+- 把 avox 嵌进产品（资源/插件/符号/打包坑） → [宿主集成注意事项](integration/README.md)
 
 **按平台查找：**
 
