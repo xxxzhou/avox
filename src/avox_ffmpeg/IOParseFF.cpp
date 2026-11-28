@@ -1441,13 +1441,14 @@ void IOParseFF::onRunTask() {
     sourceMode = AVSourceMode::downLive;
   }
   // io.startFrac: 读循环前按 duration*frac 定位(BACKWARD 落目标前最近关键帧),
-  // 失败降级从 0 起播。仅索引可信容器; h26x 不武装 bWaitKeyframe 同 seekTo 口径。
-  // asf(WMV) 2026-10-16 补入: 漏了它 ⇒ 缩图恒抓第一帧, 片头黑幕的 WMV 全出黑图。
+  // 失败降级从 0 起播。仅索引可信容器; 缩图路径(startFrac>0)见 §六569 武装等关键帧。
+  // asf 2026-10-16 / mpegts 2026-11-28 补入: 漏了它 ⇒ 缩图恒抓片头(JF stream.ts 全中招)。
   const char* fmtName0 = fmtCtx->iformat ? fmtCtx->iformat->name : "";
   const bool bStartLocateContainer =
       strstr(fmtName0, "mp4") || strstr(fmtName0, "mov") ||
       strstr(fmtName0, "matroska") || strstr(fmtName0, "webm") ||
       strstr(fmtName0, "avi") || strstr(fmtName0, "asf") ||
+      strstr(fmtName0, "mpegts") ||
       strcmp(fmtName0, "rm") == 0;
   if (startFrac > 0.0 && bStartLocateContainer && fmtCtx->duration > 0 &&
       stype == SeekType::normal && sourceMode != AVSourceMode::live) {
@@ -1460,19 +1461,9 @@ void IOParseFF::onRunTask() {
                                     AVSEEK_FLAG_BACKWARD) >= 0;
     }
     if (bLocated) {
-      bool bH26x = false;
-      for (int32_t i = 0; i < fmtCtx->nb_streams && !bH26x; i++) {
-        auto* vs = fmtCtx->streams[i];
-        if (vs->disposition & AV_DISPOSITION_ATTACHED_PIC) {
-          continue;
-        }
-        const auto cid = vs->codecpar->codec_id;
-        if (vs->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
-            (cid == AV_CODEC_ID_H264 || cid == AV_CODEC_ID_HEVC)) {
-          bH26x = true;
-        }
-      }
-      bWaitKeyframe.store(!bH26x);
+      // 定位后首包未必是关键帧(TS 二分 seek 无索引): 缩图路径一律等关键帧,
+      // 免得首帧吃到无参考的 P 帧出灰图; 定位失败不武装, 保持原降级。
+      bWaitKeyframe.store(true);
       waitKeyframeDrops = 0;
       LOGFLF(LogLevel::info, "io.startFrac located, frac:", f,
              " target_ms:", targetUs / 1000);
