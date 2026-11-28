@@ -142,15 +142,23 @@ private:
   bool parsePgsFrame(int32_t streamId, const AVPacket* pkt, int64_t ptsMs);
 // seek 落点校验: 直读 fmtCtx 到首个视频包记落点(ms), 到首个关键视频包停
 // (包数/时长兜底); 读出的包进 seekStash 回灌. 返回是否拿到视频落点.
+// needKey=false(TS 等 KEY 标志恒缺的 demuxer): 拿到首视频包落点即回.
   bool verifySeekLanding(int32_t videoStreamId, int64_t& landedMs,
-                         bool& sawKey, int32_t budgetMs = 1000);
+                         bool& sawKey, int32_t budgetMs = 1000,
+                         bool needKey = true);
 // flv 网络流 seek: 索引直跳(flvdec 自建索引不自用, 这里取目标前最近条目
 // Range 落位) → 无覆盖时平均码率估算字节位直跳+tag 重同步+落点修正。原
   bool flvEstimateSeek(int64_t posMs, int32_t videoStreamId, int64_t& landedMs,
                        bool& sawKey);
+  // TS 网络流 seek(同 flv 思路, 免 ff_seek_frame_binary 多次 Range 探测):
+  // 索引直跳(mpegts 探测期自建)→平均码率直跳+线性修正; 失败回退二分
+  bool tsEstimateSeek(int64_t posMs, int32_t videoStreamId, int64_t& landedMs,
+                      bool& sawKey);
   // 从 from 起窗口扫 FLV tag 同步点(prevTagSize 自洽+type+零流号), 命中挪读位
   // 到 tag 头起始; 裸挪读位大概率落在 tag 数据中段, demuxer 需对齐边界
   bool flvResyncTag(int64_t from);
+  // 首个非封面视频流(快跳/落点校验共用)
+  int32_t firstVideoStreamId();
   // 清空 seekStash(av_packet_free)
   void clearSeekStash();
   bool parseH26xConfig(int32_t streamId, const uint8_t *extradata, int32_t size,

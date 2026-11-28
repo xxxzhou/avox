@@ -1456,9 +1456,24 @@ void IOParseFF::onRunTask() {
     const int64_t targetUs = (int64_t)((double)fmtCtx->duration * f);
     bool bLocated = false;
     if (targetUs > 0) {
-      bLocated = avformat_seek_file(fmtCtx.get(), -1, INT64_MIN, targetUs,
-                                    INT64_MAX,
-                                    AVSEEK_FLAG_BACKWARD) >= 0;
+      if (strstr(fmtName0, "mpegts")) {
+        // TS 快跳(免二分多 Range): 失败清残留 stash 退回二分
+        int64_t landMs0 = AV_NOPTS_VALUE;
+        bool key0 = false;
+        const int32_t vid0 = firstVideoStreamId();
+        bLocated = vid0 >= 0 &&
+            tsEstimateSeek(targetUs / 1000, vid0, landMs0, key0);
+        LOGFLF(LogLevel::info, "io.startFrac ts fastseek:", bLocated ? 1 : 0,
+               " landed:", landMs0);
+        if (!bLocated) {
+          clearSeekStash();
+        }
+      }
+      if (!bLocated) {
+        bLocated = avformat_seek_file(fmtCtx.get(), -1, INT64_MIN, targetUs,
+                                      INT64_MAX,
+                                      AVSEEK_FLAG_BACKWARD) >= 0;
+      }
     }
     if (bLocated) {
       // 定位后首包未必是关键帧(TS 二分 seek 无索引): 缩图路径一律等关键帧,
@@ -1786,17 +1801,6 @@ bool IOParseFF::seekTo(int64_t pos) {
   // 上轮 seek 预读包若有残留(IO 线程停放未消费到), 先清再装填本轮校验结果
   clearSeekStash();
   // 首个非封面视频流(本地落点校验/flv 快 seek/网络落点记录三处共用)
-  auto firstVideoStreamId = [this]() -> int32_t {
-    for (int32_t i = 0; i < fmtCtx->nb_streams; i++) {
-      auto* vs = fmtCtx->streams[i];
-      if (vs->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
-          (vs->disposition & AV_DISPOSITION_ATTACHED_PIC) == 0 &&
-          vs->discard != AVDISCARD_ALL) {
-        return i;
-      }
-    }
-    return -1;
-  };
   // 落点校验只在本地文件做: RM/AVI 等老容器索引损坏时 avformat_seek_file
   // 落点不可信(RM 真机片源实测续播 seek 落回片头), 而纯 ffmpeg 同上下文重试
   // 即落准(seekprobe12) —— 校验不过就换变体重试; 网络流保持原行为不动
@@ -1819,6 +1823,19 @@ bool IOParseFF::seekTo(int64_t pos) {
     videoStreamId = firstVideoStreamId();
     bFlvFastSeek = videoStreamId >= 0;
   }
+  // TS 网络流快速 seek 门(同 flv 门形状): mpegts 无 read_seek,
+  // avformat_seek_file 退化二分探测(多次 Range 往返)
+  bool bTsFastSeek = false;
+  if (bIoAcked && !bVerifyLanding && st == SeekType::normal &&
+      sourceMode != AVSourceMode::local && fmtCtx->iformat &&
+      fmtCtx->iformat->name && strstr(fmtCtx->iformat->name, "mpegts")) {
+    videoStreamId = firstVideoStreamId();
+    bTsFastSeek = videoStreamId >= 0;
+  }
+  // TS(KEY 标志恒缺): 落点校验拿到首视频包落点即回, 播放/抽帧每次网络
+  // seek 免一次约 1s 的 KEY 白猎
+  const bool bTsNoKey = fmtCtx->iformat && fmtCtx->iformat->name &&
+      strstr(fmtCtx->iformat->name, "mpegts") != nullptr;
   // 落点(ms)与关键帧标志: 本地变体纠偏与 flv 估算跳转两条路共用
   int64_t landedMs = AV_NOPTS_VALUE;
   bool sawKey = false;
@@ -1879,18 +1896,43 @@ bool IOParseFF::seekTo(int64_t pos) {
         sawKey = false;
         bSeek = rawSeek(0);
       }
+    } else if (bTsFastSeek) {
+      bSeek = tsEstimateSeek(pos, videoStreamId, landedMs, sawKey);
+      if (bSeek) {
+        LOGFLF(LogLevel::info, "ts fastseek landed:", landedMs, " target:",
+               pos, " stash:", (int32_t)seekStash.size());
+      } else {
+        // 快跳失手退二分: 与 flv 同款, 先把读位挪目标前约 30s 估算字节处
+        LOGFLF(LogLevel::info, "ts fastseek fallback, landed:", landedMs,
+               " target:", pos);
+        clearSeekStash();
+        if (fmtCtx->duration > 0) {
+          const int64_t sz = avio_size(fmtCtx->pb);
+          const int64_t durMs = fmtCtx->duration / 1000;
+          if (sz > 0 && durMs > 0) {
+            int64_t back = (int64_t)((double)(pos - 30000) * (double)sz /
+                                     (double)durMs);
+            back = std::max<int64_t>(0, std::min<int64_t>(back, sz - 1));
+            avio_seek(fmtCtx->pb, back, SEEK_SET);
+          }
+        }
+        avformat_flush(fmtCtx.get());
+        landedMs = AV_NOPTS_VALUE;
+        sawKey = false;
+        bSeek = rawSeek(0);
+      }
     } else {
       bSeek = rawSeek(0);
       // 被打断/interrupt 竞态误杀的一次性失败(同上下文重试即准)给一次重试
       if (!bSeek && bVerifyLanding) {
         bSeek = rawSeek(0);
       }
-      // 网络源(非 flv)落点只记录不纠偏(纠偏的网络代价是多次 seek); 门含
+      // 网络源(非 flv/ts)落点只记录不纠偏(纠偏的网络代价是多次 seek); 门含
       // bIoAcked: 校验独占 fmtCtx/seekStash, 超时放行窗(IO 未停放)是并发 UB
       if (bSeek && bIoAcked && sourceMode != AVSourceMode::local) {
         videoStreamId = firstVideoStreamId();
         if (videoStreamId >= 0) {
-          verifySeekLanding(videoStreamId, landedMs, sawKey);
+          verifySeekLanding(videoStreamId, landedMs, sawKey, 1000, !bTsNoKey);
         }
       }
     }
@@ -1908,7 +1950,8 @@ bool IOParseFF::seekTo(int64_t pos) {
   // 落点校验+纠偏: 首个视频包 pts 偏差超容差(向前 2s/向后 30s)则换变体
   // 重试, 取偏差最小者; 始终超差也归位最优落点并留痕
   if (bSeek && bVerifyLanding) {
-    const bool bLanded = verifySeekLanding(videoStreamId, landedMs, sawKey);
+    const bool bLanded =
+        verifySeekLanding(videoStreamId, landedMs, sawKey, 1000, !bTsNoKey);
     const int64_t dev = bLanded ? landedMs - pos : 0;
     if (bLanded && (dev > kSeekLandFwdTolMs || dev < -kSeekLandBackTolMs)) {
       LOGFLF(LogLevel::warn, "seek mislanded, landed:", landedMs, " target:",
@@ -1925,7 +1968,7 @@ bool IOParseFF::seekTo(int64_t pos) {
         }
         int64_t land2 = AV_NOPTS_VALUE;
         bool key2 = false;
-        if (!verifySeekLanding(videoStreamId, land2, key2)) {
+        if (!verifySeekLanding(videoStreamId, land2, key2, 1000, !bTsNoKey)) {
           continue;
         }
         currentVariant = v;
@@ -1952,7 +1995,7 @@ bool IOParseFF::seekTo(int64_t pos) {
         int64_t land3 = AV_NOPTS_VALUE;
         bool key3 = false;
         if (rawSeek(bestVariant >= 0 ? bestVariant : 0) &&
-            verifySeekLanding(videoStreamId, land3, key3)) {
+            verifySeekLanding(videoStreamId, land3, key3, 1000, !bTsNoKey)) {
           finalLanded = land3;
           finalKey = key3;
         }
@@ -1993,8 +2036,22 @@ bool IOParseFF::seekTo(int64_t pos) {
   return bSeek;
 }
 
+// 首个非封面视频流(原 seekTo 内 lambda, startFrac 快跳/落点校验四处共用)
+int32_t IOParseFF::firstVideoStreamId() {
+  for (int32_t i = 0; i < fmtCtx->nb_streams; i++) {
+    auto* vs = fmtCtx->streams[i];
+    if (vs->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+        (vs->disposition & AV_DISPOSITION_ATTACHED_PIC) == 0 &&
+        vs->discard != AVDISCARD_ALL) {
+      return i;
+    }
+  }
+  return -1;
+}
+
 bool IOParseFF::verifySeekLanding(int32_t videoStreamId, int64_t& landedMs,
-                                  bool& sawKey, int32_t budgetMs) {
+                                  bool& sawKey, int32_t budgetMs,
+                                  bool needKey) {
   landedMs = AV_NOPTS_VALUE;
   sawKey = false;
   if (!fmtCtx || videoStreamId < 0) {
@@ -2021,6 +2078,11 @@ bool IOParseFF::verifySeekLanding(int32_t videoStreamId, int64_t& landedMs,
         pkt->stream_index == videoStreamId) {
       if (landedMs == AV_NOPTS_VALUE && pkt->pts != AV_NOPTS_VALUE) {
         landedMs = av_rescale_q(pkt->pts, st->time_base, {1, 1000});
+      }
+      if (!needKey && landedMs != AV_NOPTS_VALUE) {
+        // TS 等 KEY 恒缺的 demuxer: 落点已到即回, 不白读到预算(约 1s/次 seek)
+        av_packet_unref(pkt.get());
+        return true;
       }
       if (pkt->flags & AV_PKT_FLAG_KEY) {
         // 关键视频包入 stash 尾: 下游门闸可解除, 解码从 I 帧起步
@@ -2110,6 +2172,65 @@ bool IOParseFF::flvEstimateSeek(int64_t posMs, int32_t videoStreamId,
     }
     corrMs += posMs - landedMs;
     LOGFLF(LogLevel::info, "flv fastseek correct attempt:", attempt,
+           " landed:", landedMs, " target:", posMs, " corrMs:", corrMs);
+  }
+  return false;
+}
+
+bool IOParseFF::tsEstimateSeek(int64_t posMs, int32_t videoStreamId,
+                               int64_t& landedMs, bool& sawKey) {
+  landedMs = AV_NOPTS_VALUE;
+  sawKey = false;
+  if (!fmtCtx || !fmtCtx->pb || fmtCtx->duration <= 0 || posMs < 0) {
+    return false;
+  }
+  const int64_t fileSize = avio_size(fmtCtx->pb);
+  const int64_t durationMs = fmtCtx->duration / 1000;
+  if (fileSize <= 0 || durationMs <= 0) {
+    return false;
+  }
+  auto* vs = fmtCtx->streams[videoStreamId];
+  // mpegts 无 read_seek, avformat_seek_file 退化 ff_seek_frame_binary 多次
+  // Range 探测; 索引直跳(探测期 mpegts_get_dts 自建)优先, 无覆盖按平均码率
+  // 直跳+落点线性修正, Range 往返 ~4 → ~1.3
+  const AVIndexEntry* entry = avformat_index_get_entry_from_timestamp(
+      vs, av_rescale_q(posMs, {1, 1000}, vs->time_base), AVSEEK_FLAG_BACKWARD);
+  if (entry && entry->pos > 0 && entry->timestamp != AV_NOPTS_VALUE) {
+    const int64_t entryMs =
+        av_rescale_q(entry->timestamp, vs->time_base, {1, 1000});
+    if (posMs - entryMs <= kSeekLandBackTolMs &&
+        avio_seek(fmtCtx->pb, entry->pos, SEEK_SET) >= 0) {
+      avformat_flush(fmtCtx.get());
+      if (verifySeekLanding(videoStreamId, landedMs, sawKey, 2000, false) &&
+          landedMs != AV_NOPTS_VALUE &&
+          landedMs - posMs <= kSeekLandFwdTolMs) {
+        return true;
+      }
+      clearSeekStash();
+    }
+  }
+  const double bytesPerMs = (double)fileSize / (double)durationMs;
+  int64_t corrMs = 0;
+  for (int32_t attempt = 0; attempt < 3; attempt++) {
+    int64_t bytePos =
+        (int64_t)((double)(posMs + corrMs) * bytesPerMs);
+    bytePos = std::max<int64_t>(0, std::min<int64_t>(bytePos, fileSize - 1));
+    if (avio_seek(fmtCtx->pb, bytePos, SEEK_SET) < 0) {
+      return false;
+    }
+    // TS 包自带 0x47 同步+demuxer 内建 resync, 裸挪读位 flush 后即可续读
+    avformat_flush(fmtCtx.get());
+    landedMs = AV_NOPTS_VALUE;
+    sawKey = false;
+    if (!verifySeekLanding(videoStreamId, landedMs, sawKey, 2000, false)) {
+      return false;
+    }
+    const int64_t dev = landedMs - posMs;
+    if (dev <= kSeekLandFwdTolMs && dev >= -kSeekLandBackTolMs) {
+      return true;
+    }
+    corrMs += posMs - landedMs;
+    LOGFLF(LogLevel::info, "ts fastseek correct attempt:", attempt,
            " landed:", landedMs, " target:", posMs, " corrMs:", corrMs);
   }
   return false;
