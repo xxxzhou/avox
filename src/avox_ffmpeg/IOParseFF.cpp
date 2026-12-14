@@ -152,6 +152,13 @@ static void foldSweep(FFLogFoldSlot& sl, int64_t nowMs) {
 }
 
 // FFmpeg av_log 回调 -> avox logMsg, 跟 ZLMediaKit onZmLog 同模式
+// seek 冲刷截止时刻(跨线程): preSeek 在播放线程打断 IO 线程, 被打断的 demux 读
+// 在 IO 线程报 "partial file"/"Packet corrupt" 是预期噪音, 窗口内不上报(E1, §六572)
+static std::atomic<int64_t> gSeekFlushUntilMs{0};
+static inline void markSeekFlush() {
+  gSeekFlushUntilMs.store(timeStampMS() + 2000);
+}
+
 static void onFFLog(void* avcl, int ffLevel, const char* fmt, va_list vl) {
   if (ffLevel <= AV_LOG_QUIET) return;
   // 过滤低于当前 av_log_level 的日志 (av_log 默认只输出 <= warning)
@@ -166,6 +173,10 @@ static void onFFLog(void* avcl, int ffLevel, const char* fmt, va_list vl) {
   buf[len] = '\0';  // FFmpeg fmt 多带尾 \n, 不截断则日志每条 [FF] 行后多一空行
   if (len == 9 && memcmp(buf, "no frame!", 9) == 0) return;
   if (len == 0) return;
+  if (timeStampMS() < gSeekFlushUntilMs.load() &&
+      (strstr(buf, "partial file") || strstr(buf, "Packet corrupt"))) {
+    return;
+  }
   std::string msg;
   const AVClass* avc = avcl ? *(const AVClass* const*)avcl : nullptr;
   if (avc && avc->item_name) {
@@ -1752,10 +1763,12 @@ void IOParseFF::preSeek() {
   // 撤背压(pauseIOPacket)同时打断: 读线程失背压后第一次 av_read_frame 即被
   // interrupt 截停返回 AVERROR_EXIT → 循环顶 if(pauseing()) 持 ack 等待 seekTo.
   // 抢在狂奔到 EOF 之前
+  markSeekFlush();
   bInterruptRead.store(true);
 }
 
 bool IOParseFF::seekTo(int64_t pos) {
+  markSeekFlush();
   SeekType st = seekType();
   if (!fmtCtx || st == SeekType::none) {
     // preSeek 可能已置位 bInterruptRead: 早退必须清, 否则读线程被钉死在

@@ -28,7 +28,10 @@ bool needExtradata(AVCodecID codecId) {
          // alac/ape: magic cookie(24B ALACExtraConfig / APE头)是初始化必需,
          // 缺了 avcodec_open2 直接失败(ffmpeg 报 "extradata is too small"),
          // 与 wma/cook 同族。flac 不在此列 —— 它帧头自带参数, 无需配置帧。
-         codecId == AV_CODEC_ID_ALAC || codecId == AV_CODEC_ID_APE;
+         codecId == AV_CODEC_ID_ALAC || codecId == AV_CODEC_ID_APE ||
+         // vorbis: MKV/ogg 的三头(Xiph lacing)是解码器初始化必需, 缺了
+         // avcodec_open2 报 "Extradata missing" → 整轨无声(audio 族实证)
+         codecId == AV_CODEC_ID_VORBIS;
 }
 
 }  // namespace
